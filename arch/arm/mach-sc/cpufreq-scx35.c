@@ -299,7 +299,7 @@ static int sprd_update_cpu_speed(struct cpufreq_policy *policy,
 
 static int sprd_cpufreq_verify_speed(struct cpufreq_policy *policy)
 {
-	if (policy->cpu > CONFIG_NR_CPUS) {
+	if (policy->cpu >= CONFIG_NR_CPUS) {
 		pr_err("%s no such cpu id %d\n", __func__, policy->cpu);
 		return -EINVAL;
 	}
@@ -371,7 +371,7 @@ static int sprd_cpufreq_target(struct cpufreq_policy *policy,
 
 static unsigned int sprd_cpufreq_getspeed(unsigned int cpu)
 {
-	if (cpu > CONFIG_NR_CPUS) {
+	if (cpu >= CONFIG_NR_CPUS) {
 		pr_err("%s no such cpu id %d\n", __func__, cpu);
 		return -EINVAL;
 	}
