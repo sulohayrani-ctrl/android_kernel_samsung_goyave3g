@@ -16,6 +16,7 @@
 #include <asm/io.h>
 #include <linux/platform_device.h>
 #include <linux/delay.h>
+#include <linux/err.h>
 #include <linux/skbuff.h>
 #include <linux/wlan_plat.h>
 #include <mach/board.h>
@@ -60,6 +61,8 @@ static struct regulator *wlan_regulator_18 = NULL;
 int wlan_device_power(int on);
 int wlan_device_reset(int on);
 int wlan_device_set_carddetect(int on);
+static int wlan_ldo_enable(void);
+static int wlan_clk_init(void);
 
 static struct sk_buff *wlan_static_skb[WLAN_SKB_BUF_NUM];
 
@@ -108,58 +111,62 @@ static void *wifi_mem_prealloc(int section, unsigned long size)
 int __init init_wifi_mem(void)
 {
 	int i;
-	int j;
 
 	for (i = 0; i < 8; i++) {
 		wlan_static_skb[i] = dev_alloc_skb(DHD_SKB_1PAGE_BUFSIZE);
 		if (!wlan_static_skb[i])
-			goto err_skb_alloc;
+			goto err;
 	}
 
 	for (; i < 16; i++) {
 		wlan_static_skb[i] = dev_alloc_skb(DHD_SKB_2PAGE_BUFSIZE);
 		if (!wlan_static_skb[i])
-			goto err_skb_alloc;
+			goto err;
 	}
 
 	wlan_static_skb[i] = dev_alloc_skb(DHD_SKB_4PAGE_BUFSIZE);
 	if (!wlan_static_skb[i])
-		goto err_skb_alloc;
+		goto err;
 
 	for (i = 0; i < PREALLOC_WLAN_SEC_NUM; i++) {
 		wlan_mem_array[i].mem_ptr =
 		    kmalloc(wlan_mem_array[i].size, GFP_KERNEL);
 
 		if (!wlan_mem_array[i].mem_ptr)
-			goto err_mem_alloc;
+			goto err;
 	}
 
 	wlan_static_scan_buf0 = kmalloc(WLAN_SCAN_BUF_SIZE, GFP_KERNEL);
 	if (!wlan_static_scan_buf0)
-		goto err_mem_alloc;
+		goto err;
 
 	wlan_static_scan_buf1 = kmalloc(WLAN_SCAN_BUF_SIZE, GFP_KERNEL);
 	if (!wlan_static_scan_buf1)
-		goto err_mem_alloc;
+		goto err;
 
 	wlan_static_dhd_info_buf = kmalloc(WLAN_DHD_INFO_BUF_SIZE, GFP_KERNEL);
 	if (!wlan_static_dhd_info_buf)
-		goto err_mem_alloc;
+		goto err;
 
 	printk(KERN_INFO"%s: WIFI MEM Allocated\n", __func__);
 	return 0;
 
-err_mem_alloc:
-	pr_err("Failed to mem_alloc for WLAN\n");
-	for (j = 0; j < i; j++)
-		kfree(wlan_mem_array[j].mem_ptr);
-
-	i = WLAN_SKB_BUF_NUM;
-
-err_skb_alloc:
-	pr_err("Failed to skb_alloc for WLAN\n");
-	for (j = 0; j < i; j++)
-		dev_kfree_skb(wlan_static_skb[j]);
+err:
+	pr_err("Failed to allocate memory for WLAN\n");
+	for (i = 0; i < WLAN_SKB_BUF_NUM; i++) {
+		dev_kfree_skb(wlan_static_skb[i]);
+		wlan_static_skb[i] = NULL;
+	}
+	for (i = 0; i < PREALLOC_WLAN_SEC_NUM; i++) {
+		kfree(wlan_mem_array[i].mem_ptr);
+		wlan_mem_array[i].mem_ptr = NULL;
+	}
+	kfree(wlan_static_scan_buf0);
+	wlan_static_scan_buf0 = NULL;
+	kfree(wlan_static_scan_buf1);
+	wlan_static_scan_buf1 = NULL;
+	kfree(wlan_static_dhd_info_buf);
+	wlan_static_dhd_info_buf = NULL;
 
 	return -ENOMEM;
 }
@@ -180,45 +187,87 @@ static int wlan_ldo_enable(void)
 #endif
 
 	if (IS_ERR(wlan_regulator_18)) {
-		pr_err("can't get wlan 1.8V regulator\n");
-		return -1;
+		err = PTR_ERR(wlan_regulator_18);
+		pr_err("can't get wlan 1.8V regulator: %d\n", err);
+		wlan_regulator_18 = NULL;
+		return err;
 	}
 
 	err = regulator_set_voltage(wlan_regulator_18,1800000,1800000);
 	if (err){
-		pr_err("can't set wlan to 1.8V.\n");
-		return -1;
+		pr_err("can't set wlan to 1.8V: %d\n", err);
+		goto err_put;
 	}
 
-	regulator_set_mode(wlan_regulator_18, REGULATOR_MODE_STANDBY);
-	regulator_enable(wlan_regulator_18);
+	err = regulator_set_mode(wlan_regulator_18, REGULATOR_MODE_STANDBY);
+	if (err) {
+		pr_err("can't set wlan regulator mode: %d\n", err);
+		goto err_put;
+	}
+
+	err = regulator_enable(wlan_regulator_18);
+	if (err) {
+		pr_err("can't enable wlan 1.8V regulator: %d\n", err);
+		goto err_put;
+	}
 	return 0;
+
+err_put:
+	regulator_put(wlan_regulator_18);
+	wlan_regulator_18 = NULL;
+	return err;
 }
 
-static void wlan_clk_init(void)
+static int wlan_clk_init(void)
 {
 	struct clk *wlan_clk;
 	struct clk *clk_parent;
+	int err;
 /*8825ea/openphone use aux0 garda use aux1*/
 #ifdef CONFIG_MACH_GARDA
 	wlan_clk = clk_get(NULL, "clk_aux1");
-	if (IS_ERR(wlan_clk)) {
-		printk("clock: failed to get clk_aux1\n");
-	}
 #else
 	wlan_clk = clk_get(NULL, "clk_aux0");
-	if (IS_ERR(wlan_clk)) {
-		printk("clock: failed to get clk_aux0\n");
-	}
 #endif
-	clk_parent = clk_get(NULL, "ext_32k");
-	if (IS_ERR(clk_parent)) {
-		printk("failed to get parent ext_32k\n");
+	if (IS_ERR(wlan_clk)) {
+		err = PTR_ERR(wlan_clk);
+		pr_err("clock: failed to get Wi-Fi clock: %d\n", err);
+		return err;
 	}
 
-	clk_set_parent(wlan_clk, clk_parent);
-	clk_set_rate(wlan_clk, 32000);
-	clk_enable(wlan_clk);
+	clk_parent = clk_get(NULL, "ext_32k");
+	if (IS_ERR(clk_parent)) {
+		err = PTR_ERR(clk_parent);
+		pr_err("failed to get parent ext_32k: %d\n", err);
+		goto err_put_clk;
+	}
+
+	err = clk_set_parent(wlan_clk, clk_parent);
+	if (err) {
+		pr_err("failed to set Wi-Fi clock parent: %d\n", err);
+		goto err_put_parent;
+	}
+
+	err = clk_set_rate(wlan_clk, 32000);
+	if (err) {
+		pr_err("failed to set Wi-Fi clock rate: %d\n", err);
+		goto err_put_parent;
+	}
+
+	err = clk_prepare_enable(wlan_clk);
+	if (err) {
+		pr_err("failed to enable Wi-Fi clock: %d\n", err);
+		goto err_put_parent;
+	}
+
+	clk_put(clk_parent);
+	return 0;
+
+err_put_parent:
+	clk_put(clk_parent);
+err_put_clk:
+	clk_put(wlan_clk);
+	return err;
 }
 
 extern void mmc_ctrl_power(struct mmc_host *host, bool onoff);
@@ -234,15 +283,26 @@ EXPORT_SYMBOL(wlan_set_mmchost);
 
 int wlan_device_power(int on)
 {
-	int i;
+	int ret;
+
 	pr_info("%s:%d \n", __func__, on);
 
-	if(on) {
-  		gpio_direction_output(GPIO_WIFI_SHUTDOWN, 1);
+	ret = gpio_direction_output(GPIO_WIFI_SHUTDOWN, 0);
+	if (ret) {
+		pr_err("failed to set Wi-Fi power GPIO: %d\n", ret);
+		return ret;
 	}
-	else {
-		gpio_direction_output(GPIO_WIFI_SHUTDOWN, 0);
+
+	if (on) {
+		mdelay(10);
+		ret = gpio_direction_output(GPIO_WIFI_SHUTDOWN, 1);
+		if (ret) {
+			pr_err("failed to enable Wi-Fi power GPIO: %d\n", ret);
+			return ret;
+		}
+		mdelay(200);
 	}
+
 	wlan_device_power_state = on;
 	
 	// WLAN SDIO init CLK Patch
@@ -331,20 +391,65 @@ static struct platform_device sprd_wlan_device = {
 static int __init wlan_device_init(void)
 {
 	int ret;
-	init_wifi_mem();
-//	wlan_ldo_enable();
-	wlan_clk_init();
-	gpio_request(GPIO_WIFI_IRQ, "oob_irq");
-	gpio_direction_input(GPIO_WIFI_IRQ);
+	int irq;
 
-	wlan_resources[1].start = gpio_to_irq(GPIO_WIFI_IRQ);
-	wlan_resources[1].end = gpio_to_irq(GPIO_WIFI_IRQ);
+	ret = init_wifi_mem();
+	if (ret)
+		return ret;
 
-	gpio_request(GPIO_WIFI_SHUTDOWN,"wifi_pwd");
-	gpio_direction_output(GPIO_WIFI_SHUTDOWN, 0);
+	ret = wlan_ldo_enable();
+	if (ret)
+		return ret;
+
+	ret = wlan_clk_init();
+	if (ret)
+		return ret;
+
+	ret = gpio_request(GPIO_WIFI_IRQ, "oob_irq");
+	if (ret) {
+		pr_err("failed to request Wi-Fi IRQ GPIO: %d\n", ret);
+		return ret;
+	}
+
+	ret = gpio_direction_input(GPIO_WIFI_IRQ);
+	if (ret) {
+		pr_err("failed to configure Wi-Fi IRQ GPIO: %d\n", ret);
+		goto err_free_irq;
+	}
+
+	irq = gpio_to_irq(GPIO_WIFI_IRQ);
+	if (irq < 0) {
+		pr_err("failed to map Wi-Fi IRQ GPIO\n");
+		ret = -EINVAL;
+		goto err_free_irq;
+	}
+	wlan_resources[1].start = irq;
+	wlan_resources[1].end = irq;
+
+	ret = gpio_request(GPIO_WIFI_SHUTDOWN, "wifi_pwd");
+	if (ret) {
+		pr_err("failed to request Wi-Fi power GPIO: %d\n", ret);
+		goto err_free_irq;
+	}
+
+	ret = gpio_direction_output(GPIO_WIFI_SHUTDOWN, 0);
+	if (ret) {
+		pr_err("failed to configure Wi-Fi power GPIO: %d\n", ret);
+		goto err_free_power;
+	}
 
 	ret = platform_device_register(&sprd_wlan_device);
+	if (ret) {
+		pr_err("failed to register Wi-Fi platform device: %d\n", ret);
+		goto err_free_power;
+	}
 
+	return 0;
+
+err_free_power:
+	gpio_free(GPIO_WIFI_SHUTDOWN);
+err_free_irq:
+	gpio_free(GPIO_WIFI_IRQ);
 	return ret;
 }
 

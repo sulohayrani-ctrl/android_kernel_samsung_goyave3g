@@ -26,7 +26,7 @@
 #include <dt-bindings/video/gen-panel.h>
 
 / {
-	model = "Spreadtrum SP7730G board";
+	model = "Samsung SM-T113 (Galaxy Tab 3 VE)";
         sprd,sc-id = <8830 4 0x20000>;
 	chosen {
 		bootargs = "init=/init root=/dev/ram0 rw";
